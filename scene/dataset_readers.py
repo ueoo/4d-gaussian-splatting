@@ -3,30 +3,42 @@
 # GRAPHDECO research group, https://team.inria.fr/graphdeco
 # All rights reserved.
 #
-# This software is free for non-commercial, research and evaluation use 
+# This software is free for non-commercial, research and evaluation use
 # under the terms of the LICENSE.md file.
 #
 # For inquiries contact  george.drettakis@inria.fr
 #
 
+import json
 import os
 import sys
-from PIL import Image
-from typing import NamedTuple
-from scene.colmap_loader import read_extrinsics_text, read_intrinsics_text, qvec2rotmat, \
-    read_extrinsics_binary, read_intrinsics_binary, read_points3D_binary, read_points3D_text
-from utils.graphics_utils import getWorld2View2, focal2fov, fov2focal
-import numpy as np
-import json
-from pathlib import Path
-from plyfile import PlyData, PlyElement
-from utils.sh_utils import SH2RGB
-from scene.gaussian_model import BasicPointCloud
-from tqdm import tqdm
-import torch
-from utils.general_utils import fps
+
 from multiprocessing.pool import ThreadPool
+from pathlib import Path
+from typing import NamedTuple
+
 import imagesize
+import numpy as np
+import torch
+
+from PIL import Image
+from plyfile import PlyData, PlyElement
+from tqdm import tqdm, trange
+
+from scene.colmap_loader import (
+    qvec2rotmat,
+    read_extrinsics_binary,
+    read_extrinsics_text,
+    read_intrinsics_binary,
+    read_intrinsics_text,
+    read_points3D_binary,
+    read_points3D_text,
+)
+from scene.gaussian_model import BasicPointCloud
+from utils.general_utils import fps
+from utils.graphics_utils import focal2fov, fov2focal, getWorld2View2
+from utils.sh_utils import SH2RGB
+
 
 class CameraInfo(NamedTuple):
     uid: int
@@ -46,12 +58,14 @@ class CameraInfo(NamedTuple):
     cx: float = -1.0
     cy: float = -1.0
 
+
 class SceneInfo(NamedTuple):
     point_cloud: BasicPointCloud
     train_cameras: list
     test_cameras: list
     nerf_normalization: dict
     ply_path: str
+
 
 def getNerfppNorm(cam_info):
     def get_center_and_diag(cam_centers):
@@ -76,12 +90,13 @@ def getNerfppNorm(cam_info):
 
     return {"translate": translate, "radius": radius}
 
+
 def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder):
     cam_infos = []
     for idx, key in enumerate(cam_extrinsics):
-        sys.stdout.write('\r')
+        sys.stdout.write("\r")
         # the exact output you're looking for:
-        sys.stdout.write("Reading camera {}/{}".format(idx+1, len(cam_extrinsics)))
+        sys.stdout.write("Reading camera {}/{}".format(idx + 1, len(cam_extrinsics)))
         sys.stdout.flush()
 
         extr = cam_extrinsics[key]
@@ -93,49 +108,71 @@ def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder):
         R = np.transpose(qvec2rotmat(extr.qvec))
         T = np.array(extr.tvec)
 
-        if intr.model=="SIMPLE_PINHOLE":
+        if intr.model == "SIMPLE_PINHOLE":
             focal_length_x = intr.params[0]
             FovY = focal2fov(focal_length_x, height)
             FovX = focal2fov(focal_length_x, width)
-        elif intr.model=="PINHOLE":
+        elif intr.model == "PINHOLE":
             focal_length_x = intr.params[0]
             focal_length_y = intr.params[1]
             FovY = focal2fov(focal_length_y, height)
             FovX = focal2fov(focal_length_x, width)
         else:
-            assert False, "Colmap camera model not handled: only undistorted datasets (PINHOLE or SIMPLE_PINHOLE cameras) supported!"
+            assert (
+                False
+            ), "Colmap camera model not handled: only undistorted datasets (PINHOLE or SIMPLE_PINHOLE cameras) supported!"
 
         image_path = os.path.join(images_folder, os.path.basename(extr.name))
         image_name = os.path.basename(image_path).split(".")[0]
         image = Image.open(image_path)
 
-        cam_info = CameraInfo(uid=uid, R=R, T=T, FovY=FovY, FovX=FovX, image=image,
-                              image_path=image_path, image_name=image_name, width=width, height=height)
+        cam_info = CameraInfo(
+            uid=uid,
+            R=R,
+            T=T,
+            FovY=FovY,
+            FovX=FovX,
+            image=image,
+            image_path=image_path,
+            image_name=image_name,
+            width=width,
+            height=height,
+        )
         cam_infos.append(cam_info)
-    sys.stdout.write('\n')
+    sys.stdout.write("\n")
     return cam_infos
+
 
 def fetchPly(path):
     plydata = PlyData.read(path)
-    vertices = plydata['vertex']
-    positions = np.vstack([vertices['x'], vertices['y'], vertices['z']]).T
-    colors = np.vstack([vertices['red'], vertices['green'], vertices['blue']]).T / 255.0
-    if 'nx' in vertices:
-        normals = np.vstack([vertices['nx'], vertices['ny'], vertices['nz']]).T
+    vertices = plydata["vertex"]
+    positions = np.vstack([vertices["x"], vertices["y"], vertices["z"]]).T
+    colors = np.vstack([vertices["red"], vertices["green"], vertices["blue"]]).T / 255.0
+    if "nx" in vertices:
+        normals = np.vstack([vertices["nx"], vertices["ny"], vertices["nz"]]).T
     else:
         normals = np.zeros_like(positions)
-    if 'time' in vertices:
-        timestamp = vertices['time'][:, None]
+    if "time" in vertices:
+        timestamp = vertices["time"][:, None]
     else:
         timestamp = None
     return BasicPointCloud(points=positions, colors=colors, normals=normals, time=timestamp)
 
+
 def storePly(path, xyz, rgb):
     # Define the dtype for the structured array
-    dtype = [('x', 'f4'), ('y', 'f4'), ('z', 'f4'),
-            ('nx', 'f4'), ('ny', 'f4'), ('nz', 'f4'),
-            ('red', 'u1'), ('green', 'u1'), ('blue', 'u1')]
-    
+    dtype = [
+        ("x", "f4"),
+        ("y", "f4"),
+        ("z", "f4"),
+        ("nx", "f4"),
+        ("ny", "f4"),
+        ("nz", "f4"),
+        ("red", "u1"),
+        ("green", "u1"),
+        ("blue", "u1"),
+    ]
+
     normals = np.zeros_like(xyz)
 
     elements = np.empty(xyz.shape[0], dtype=dtype)
@@ -143,9 +180,10 @@ def storePly(path, xyz, rgb):
     elements[:] = list(map(tuple, attributes))
 
     # Create the PlyData object and write to file
-    vertex_element = PlyElement.describe(elements, 'vertex')
+    vertex_element = PlyElement.describe(elements, "vertex")
     ply_data = PlyData([vertex_element])
     ply_data.write(path)
+
 
 def readColmapSceneInfo(path, images, eval, llffhold=8, num_pts_ratio=1.0):
     try:
@@ -160,8 +198,10 @@ def readColmapSceneInfo(path, images, eval, llffhold=8, num_pts_ratio=1.0):
         cam_intrinsics = read_intrinsics_text(cameras_intrinsic_file)
 
     reading_dir = "images" if images == None else images
-    cam_infos_unsorted = readColmapCameras(cam_extrinsics=cam_extrinsics, cam_intrinsics=cam_intrinsics, images_folder=os.path.join(path, reading_dir))
-    cam_infos = sorted(cam_infos_unsorted.copy(), key = lambda x : x.image_name)
+    cam_infos_unsorted = readColmapCameras(
+        cam_extrinsics=cam_extrinsics, cam_intrinsics=cam_intrinsics, images_folder=os.path.join(path, reading_dir)
+    )
+    cam_infos = sorted(cam_infos_unsorted.copy(), key=lambda x: x.image_name)
 
     if eval:
         train_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold != 0]
@@ -191,41 +231,43 @@ def readColmapSceneInfo(path, images, eval, llffhold=8, num_pts_ratio=1.0):
         mean_xyz = pcd.points.mean(axis=0)
         min_rand_xyz = mean_xyz - np.array([0.5, 0.5, 0.5])
         max_rand_xyz = mean_xyz + np.array([0.5, 2.0, 0.5])
-        xyz = np.concatenate([pcd.points, 
-                              np.random.random((num_pts, 3)) * (max_rand_xyz - min_rand_xyz) + min_rand_xyz], 
-                              axis=0)
-        colors = np.concatenate([pcd.colors, 
-                              SH2RGB(np.random.random((num_pts, 3)) / 255.0)], 
-                              axis=0)
-        normals = np.concatenate([pcd.normals, 
-                              np.zeros((num_pts, 3))], 
-                              axis=0)
+        xyz = np.concatenate(
+            [pcd.points, np.random.random((num_pts, 3)) * (max_rand_xyz - min_rand_xyz) + min_rand_xyz], axis=0
+        )
+        colors = np.concatenate([pcd.colors, SH2RGB(np.random.random((num_pts, 3)) / 255.0)], axis=0)
+        normals = np.concatenate([pcd.normals, np.zeros((num_pts, 3))], axis=0)
         pcd = BasicPointCloud(points=xyz, colors=colors, normals=normals)
 
-    scene_info = SceneInfo(point_cloud=pcd,
-                           train_cameras=train_cam_infos,
-                           test_cameras=test_cam_infos,
-                           nerf_normalization=nerf_normalization,
-                           ply_path=ply_path)
+    scene_info = SceneInfo(
+        point_cloud=pcd,
+        train_cameras=train_cam_infos,
+        test_cameras=test_cam_infos,
+        nerf_normalization=nerf_normalization,
+        ply_path=ply_path,
+    )
     return scene_info
 
-def readCamerasFromTransforms(path, transformsfile, white_background, extension=".png", time_duration=None, frame_ratio=1, dataloader=False):
+
+def readCamerasFromTransforms(
+    path, transformsfile, white_background, extension=".png", time_duration=None, frame_ratio=1, dataloader=False
+):
     cam_infos = []
 
     with open(os.path.join(path, transformsfile)) as json_file:
         contents = json.load(json_file)
     if "camera_angle_x" in contents:
         fovx = contents["camera_angle_x"]
-        
+
     frames = contents["frames"]
     tbar = tqdm(range(len(frames)))
+
     def frame_read_fn(idx_frame):
         idx = idx_frame[0]
         frame = idx_frame[1]
-        timestamp = frame.get('time', 0.0)
+        timestamp = frame.get("time", 0.0)
         if frame_ratio > 1:
             timestamp /= frame_ratio
-        if time_duration is not None and 'time' in frame:
+        if time_duration is not None and "time" in frame:
             if timestamp < time_duration[0] or timestamp > time_duration[1]:
                 return
 
@@ -238,32 +280,34 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
 
         # get the world-to-camera transform and set R, T
         w2c = np.linalg.inv(c2w)
-        R = np.transpose(w2c[:3,:3])  # R is stored transposed due to 'glm' in CUDA code
+        R = np.transpose(w2c[:3, :3])  # R is stored transposed due to 'glm' in CUDA code
         T = w2c[:3, 3]
 
-        image_path = os.path.join(path, cam_name) # .replace('hdImgs_unditorted', 'hdImgs_unditorted_rgba').replace('.jpg', '.png')
+        image_path = os.path.join(
+            path, cam_name
+        )  # .replace('hdImgs_unditorted', 'hdImgs_unditorted_rgba').replace('.jpg', '.png')
         image_name = Path(cam_name).stem
-        
+
         if not dataloader:
             with Image.open(image_path) as image_load:
                 im_data = np.array(image_load.convert("RGBA"))
 
-            bg = np.array([1,1,1]) if white_background else np.array([0, 0, 0])
+            bg = np.array([1, 1, 1]) if white_background else np.array([0, 0, 0])
 
             norm_data = im_data / 255.0
-            arr = norm_data[:,:,:3] * norm_data[:, :, 3:4] + bg * (1 - norm_data[:, :, 3:4])
+            arr = norm_data[:, :, :3] * norm_data[:, :, 3:4] + bg * (1 - norm_data[:, :, 3:4])
             if norm_data[:, :, 3:4].min() < 1:
                 arr = np.concatenate([arr, norm_data[:, :, 3:4]], axis=2)
-                image = Image.fromarray(np.array(arr*255.0, dtype=np.byte), "RGBA")
+                image = Image.fromarray(np.array(arr * 255.0, dtype=np.byte), "RGBA")
             else:
-                image = Image.fromarray(np.array(arr*255.0, dtype=np.byte), "RGB")
+                image = Image.fromarray(np.array(arr * 255.0, dtype=np.byte), "RGB")
 
             width, height = image.size[0], image.size[1]
         else:
             image = np.empty(0)
             width, height = imagesize.get(image_path)
-        
-        if 'depth_path' in frame:
+
+        if "depth_path" in frame:
             depth_name = frame["depth_path"]
             if not extension in frame["depth_path"]:
                 depth_name = frame["depth_path"] + extension
@@ -272,48 +316,117 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
         else:
             depth = None
         tbar.update(1)
-        if 'fl_x' in frame and 'fl_y' in frame and 'cx' in frame and 'cy' in frame:
+        if "fl_x" in frame and "fl_y" in frame and "cx" in frame and "cy" in frame:
             FovX = FovY = -1.0
-            fl_x = frame['fl_x']
-            fl_y = frame['fl_y']
-            cx = frame['cx']
-            cy = frame['cy']
-            return CameraInfo(uid=idx, R=R, T=T, FovY=FovY, FovX=FovX, image=image, depth=depth,
-                        image_path=image_path, image_name=image_name, width=width, height=height, timestamp=timestamp,
-                        fl_x=fl_x, fl_y=fl_y, cx=cx, cy=cy)
-            
-        elif 'fl_x' in contents and 'fl_y' in contents and 'cx' in contents and 'cy' in contents:
+            fl_x = frame["fl_x"]
+            fl_y = frame["fl_y"]
+            cx = frame["cx"]
+            cy = frame["cy"]
+            return CameraInfo(
+                uid=idx,
+                R=R,
+                T=T,
+                FovY=FovY,
+                FovX=FovX,
+                image=image,
+                depth=depth,
+                image_path=image_path,
+                image_name=image_name,
+                width=width,
+                height=height,
+                timestamp=timestamp,
+                fl_x=fl_x,
+                fl_y=fl_y,
+                cx=cx,
+                cy=cy,
+            )
+
+        elif "fl_x" in contents and "fl_y" in contents and "cx" in contents and "cy" in contents:
             FovX = FovY = -1.0
-            fl_x = contents['fl_x']
-            fl_y = contents['fl_y']
-            cx = contents['cx']
-            cy = contents['cy']
-            return CameraInfo(uid=idx, R=R, T=T, FovY=FovY, FovX=FovX, image=image, depth=depth,
-                        image_path=image_path, image_name=image_name, width=width, height=height, timestamp=timestamp,
-                        fl_x=fl_x, fl_y=fl_y, cx=cx, cy=cy)
+            fl_x = contents["fl_x"]
+            fl_y = contents["fl_y"]
+            cx = contents["cx"]
+            cy = contents["cy"]
+            return CameraInfo(
+                uid=idx,
+                R=R,
+                T=T,
+                FovY=FovY,
+                FovX=FovX,
+                image=image,
+                depth=depth,
+                image_path=image_path,
+                image_name=image_name,
+                width=width,
+                height=height,
+                timestamp=timestamp,
+                fl_x=fl_x,
+                fl_y=fl_y,
+                cx=cx,
+                cy=cy,
+            )
         else:
             fovy = focal2fov(fov2focal(fovx, width), height)
             FovY = fovy
             FovX = fovx
-            return CameraInfo(uid=idx, R=R, T=T, FovY=FovY, FovX=FovX, image=image, depth=depth,
-                            image_path=image_path, image_name=image_name, width=width, height=height, timestamp=timestamp)
-    
+            return CameraInfo(
+                uid=idx,
+                R=R,
+                T=T,
+                FovY=FovY,
+                FovX=FovX,
+                image=image,
+                depth=depth,
+                image_path=image_path,
+                image_name=image_name,
+                width=width,
+                height=height,
+                timestamp=timestamp,
+            )
+
     with ThreadPool() as pool:
         cam_infos = pool.map(frame_read_fn, zip(list(range(len(frames))), frames))
         pool.close()
         pool.join()
-        
+
     cam_infos = [cam_info for cam_info in cam_infos if cam_info is not None]
-    
+
     return cam_infos
 
-def readNerfSyntheticInfo(path, white_background, eval, extension=".png", num_pts=100_000, time_duration=None, num_extra_pts=0, frame_ratio=1, dataloader=False):
-    
+
+def readNerfSyntheticInfo(
+    path,
+    white_background,
+    eval,
+    extension=".png",
+    num_pts=100_000,
+    time_duration=None,
+    num_extra_pts=0,
+    frame_ratio=1,
+    dataloader=False,
+):
+
     print("Reading Training Transforms")
-    train_cam_infos = readCamerasFromTransforms(path, "transforms_train.json", white_background, extension, time_duration=time_duration, frame_ratio=frame_ratio, dataloader=dataloader)
+    train_cam_infos = readCamerasFromTransforms(
+        path,
+        "transforms_train.json",
+        white_background,
+        extension,
+        time_duration=time_duration,
+        frame_ratio=frame_ratio,
+        dataloader=dataloader,
+    )
     print("Reading Test Transforms")
-    test_cam_infos = readCamerasFromTransforms(path, "transforms_test.json" if not path.endswith('lego') else "transforms_val.json", white_background, extension, time_duration=time_duration, frame_ratio=frame_ratio, dataloader=dataloader)
-    
+    test_cam_infos = readCamerasFromTransforms(
+        path,
+        "transforms_test.json" if not path.endswith("lego") else "transforms_val.json",
+        white_background,
+        extension,
+        time_duration=time_duration,
+        frame_ratio=frame_ratio,
+        dataloader=dataloader,
+    )
+
     if not eval:
         train_cam_infos.extend(test_cam_infos)
         test_cam_infos = []
@@ -324,7 +437,7 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png", num_pt
     if not os.path.exists(ply_path):
         # Since this data set has no colmap data, we start with random points
         print(f"Generating random point cloud ({num_pts})...")
-        
+
         # We create random points inside the bounds of the synthetic Blender scenes
         xyz = np.random.random((num_pts, 3)) * 2.6 - 1.3
         shs = np.random.random((num_pts, 3)) / 255.0
@@ -347,20 +460,20 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png", num_pt
         rgb = pcd.colors[mask]
         normals = pcd.normals[mask]
         if times is not None:
-            time_mask = (times[:,0] < time_duration[1]) & (times[:,0] > time_duration[0])
+            time_mask = (times[:, 0] < time_duration[1]) & (times[:, 0] > time_duration[0])
             xyz = xyz[time_mask]
             rgb = rgb[time_mask]
             normals = normals[time_mask]
             times = times[time_mask]
         pcd = BasicPointCloud(points=xyz, colors=rgb, normals=normals, time=times)
-        
+
     if num_extra_pts > 0:
         times = pcd.time
         xyz = pcd.points
         rgb = pcd.colors
         normals = pcd.normals
         bound_min, bound_max = xyz.min(0), xyz.max(0)
-        radius = 60.0 # (bound_max - bound_min).mean() + 10
+        radius = 60.0  # (bound_max - bound_min).mean() + 10
         phi = 2.0 * np.pi * np.random.rand(num_extra_pts)
         theta = np.arccos(2.0 * np.random.rand(num_extra_pts) - 1.0)
         x = radius * np.sin(theta) * np.cos(phi)
@@ -369,28 +482,25 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png", num_pt
         xyz_extra = np.stack([x, y, z], axis=1)
         normals_extra = np.zeros_like(xyz_extra)
         rgb_extra = np.ones((num_extra_pts, 3)) / 2
-        
+
         xyz = np.concatenate([xyz, xyz_extra], axis=0)
         rgb = np.concatenate([rgb, rgb_extra], axis=0)
         normals = np.concatenate([normals, normals_extra], axis=0)
-        
+
         if times is not None:
             times_extra = torch.zeros(((num_extra_pts, 3))) + (time_duration[0] + time_duration[1]) / 2
             times = np.concatenate([times, times_extra], axis=0)
-            
-        pcd = BasicPointCloud(points=xyz, 
-                              colors=rgb,
-                              normals=normals,
-                              time=times)
-        
-    scene_info = SceneInfo(point_cloud=pcd,
-                           train_cameras=train_cam_infos,
-                           test_cameras=test_cam_infos,
-                           nerf_normalization=nerf_normalization,
-                           ply_path=ply_path)
+
+        pcd = BasicPointCloud(points=xyz, colors=rgb, normals=normals, time=times)
+
+    scene_info = SceneInfo(
+        point_cloud=pcd,
+        train_cameras=train_cam_infos,
+        test_cameras=test_cam_infos,
+        nerf_normalization=nerf_normalization,
+        ply_path=ply_path,
+    )
     return scene_info
 
-sceneLoadTypeCallbacks = {
-    "Colmap": readColmapSceneInfo,
-    "Blender" : readNerfSyntheticInfo
-}
+
+sceneLoadTypeCallbacks = {"Colmap": readColmapSceneInfo, "Blender": readNerfSyntheticInfo}
